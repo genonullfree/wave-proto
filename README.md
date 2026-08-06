@@ -50,19 +50,79 @@ client sends public value to server ---> server receives public value and genera
                                             it's own private + public values
                                     <--- server calculates the shared secret and
                                             sends its public value to the client
-client receives the public value         server applies the shared secret as the
-and calculates the shared secret            encryption key
+client receives the public value         server derives the handshake keys from
+and calculates the shared secret            the shared secret via HKDF-SHA256
 
-client applies shared secret as
-the encryption key
+client derives the handshake keys
+from the shared secret via HKDF-SHA256
 
 client generates an AES256 key      ---> server receives the AES256 key, decrypts it
-and sends it encrypted with the             and applies it as the encryption key
-shared secret to the server
+and sends it encrypted with the             and derives the session keys from it
+handshake keys to the server
 
-client applies the AES256 key
-as the encryption key
+client derives the session keys
+from the AES256 key
 ```
+
+## Protocol Details
+
+### Framing
+
+Every Wave message is framed before encryption:
+```
+4 byte magic: b'wave'
+4 byte length (big endian)
+payload data[..length]
+```
+Messages are capped at 32 KiB of payload. Once a session is established, the
+frame is encrypted with AES-256-GCM and transmitted as:
+```
+12 byte nonce
+AES-256-GCM ciphertext + tag
+```
+
+### Key derivation
+
+The raw ECDH shared secret is never used directly as an encryption key. Both
+the handshake keys and the session keys are derived with HKDF-SHA256, using
+two distinct info labels to produce a **separate key for each direction**:
+
+```
+i2r = HKDF-SHA256(ikm, info = "wave-proto v1 i2r")   // initiator -> responder
+r2i = HKDF-SHA256(ikm, info = "wave-proto v1 r2i")   // responder -> initiator
+```
+
+The initiator (whoever called `.connect()`) encrypts with `i2r` and decrypts
+with `r2i`; the responder does the reverse. Because the two directions never
+share a key, neither peer can have its own traffic reflected back at it, and
+each direction gets its own independent nonce sequence.
+
+### Nonces and replay protection
+
+The 12-byte GCM nonce is not random. It is four zero bytes followed by a
+big-endian 64-bit send counter:
+```
+00 00 00 00 | counter (u64, big endian)
+```
+Since each direction has its own key and its own counter, a nonce can never
+repeat under a given key.
+
+That counter doubles as the packet's sequence number. Each peer tracks the
+highest sequence number it has accepted plus a 64-packet sliding window
+bitmap (the same scheme IPsec uses), so ordinary UDP reordering is tolerated
+while replayed packets are rejected. The sequence number is only checked
+*after* the GCM authentication tag verifies, so forged packets cannot advance
+the window and lock out the legitimate peer. A rejected replay is dropped
+without disturbing the session.
+
+### Rekeying
+
+A session key is retired after 2^20 messages or 32 GiB, whichever comes
+first — both well below the limits for a single AES-GCM key. When the limit
+is reached, the initiator transparently performs a fresh handshake before
+sending, and the responder follows automatically. Only the initiator can
+drive a rekey; if a responder reaches the limit it returns an error asking
+the application to have the peer reconnect.
 
 ## Sending and Receiving
 
@@ -91,8 +151,56 @@ oldest first (FIFO). This function returns a vector of sent message length
 values.
 
 
+## Security Properties
+
+What Wave **does** provide, once a session is established:
+
+- Confidentiality and integrity of message contents (AES-256-GCM).
+- Forward secrecy against passive recording, via ephemeral ECDH keys.
+- Replay rejection within a 64-packet sliding window.
+- Independent keys per direction, so traffic cannot be reflected.
+- Automatic rekeying before a key is over-used.
+
+### Man-in-the-middle: NOT protected against
+
+**Wave does not authenticate peers.** The ECDH exchange is anonymous: public
+keys are sent in the clear with no signature, certificate, pre-shared key, or
+fingerprint check binding a key to the peer you think you are talking to.
+
+An attacker positioned on the network path (or simply able to spoof UDP
+packets between the two endpoints) can complete one handshake with the client
+and a separate one with the server, then relay traffic between them —
+reading and modifying everything in transit. Neither side can detect this.
+
+Forward secrecy does not help here: it protects recorded traffic from being
+decrypted later, but an active attacker who man-in-the-middles the handshake
+holds the keys from the start.
+
+This means Wave protects you from **passive eavesdroppers**, not from an
+active attacker. Do not use it where an adversary can be on the network path.
+Fixing this requires authenticating the exchanged public keys — signing them
+with a long-term identity key, pinning them on first use, or mixing a
+pre-shared secret into the handshake — which Wave does not currently do.
+
+### Other known limitations
+
+- Peers are identified only by UDP source address, which is spoofable.
+- There are no handshake timeouts; a peer that stops responding mid-handshake
+  will block the call.
+- Undecryptable packets are dropped without tearing down the session, but a
+  well-formed plaintext public key from a spoofed source address will still
+  reset it and force a renegotiation.
+
+## Compatibility
+
+Version 0.1.0 changed key derivation and nonce construction. It is **not wire
+compatible with 0.0.3** — both peers must be running the same major version.
+
+
 **DISCLAIMER**
 This protocol has not been audited nor designed for top-tier security and
 safety. It was designed with basic encryption principles in mind but does not
-cover all edge cases and is likely flawed. See license file for more details,
-but basically: use at your own risk.
+cover all edge cases and is likely flawed. In particular it does **not**
+authenticate peers and so does not defend against an active man-in-the-middle
+attacker; see the Security Properties section above. See license file for more
+details, but basically: use at your own risk.

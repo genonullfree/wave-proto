@@ -1150,14 +1150,17 @@ dependencies = [
 
 [[package]]
 name = "wave-proto"
-version = "0.0.3"
+version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
  "async-net",
  "async-std",
+ "hkdf",
  "k256",
  "rand",
+ "sha2",
+ "zeroize",
 ]
 
 [[package]]
