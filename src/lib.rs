@@ -10,19 +10,28 @@ use k256::{
     ecdh::{EphemeralSecret, SharedSecret},
 };
 use sha2::Sha256;
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
+use std::time::Duration;
 use zeroize::Zeroize;
 
 #[derive(Clone)]
 pub struct Wave {
     socket: UdpSocket,
-    remote: Vec<Remote>,
-    queues: Vec<Queue>,
+    // Keyed by peer address: every lookup on the packet path is a hash lookup
+    // rather than a linear scan of every peer we have ever spoken to.
+    remote: HashMap<SocketAddr, Remote>,
+    // Messages that failed to send, keyed by their destination.
+    queues: HashMap<SocketAddr, Vec<Vec<u8>>>,
     // Packets read from the socket while waiting on a specific remote
     // (e.g. mid-handshake) that turned out to be from a different remote.
     // Buffered here so a later, unrelated receive() can still see them.
+    // Stays a Vec: arrival order is meaningful here, unlike peer state.
     pending: Vec<(SocketAddr, Vec<u8>)>,
+    // How long a mid-handshake read will wait before giving up. See
+    // HANDSHAKE_TIMEOUT.
+    handshake_timeout: Duration,
 }
 
 #[derive(Clone)]
@@ -43,12 +52,6 @@ enum Role {
     Responder,
 }
 
-#[derive(Clone)]
-struct Queue {
-    addr: SocketAddr,
-    messages: Vec<Vec<u8>>,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 enum Status {
     Start,
@@ -64,6 +67,11 @@ impl Wave {
     // specific remote, so a flood of unrelated packets can't grow `pending`
     // unboundedly while a handshake is in progress.
     const MAX_PENDING: usize = 64;
+    // How long a *mid-handshake* read waits for the peer to say the next thing
+    // before the handshake is abandoned. Only the handshake is bounded: an
+    // idle receive() waiting for a first packet from anybody still blocks
+    // indefinitely, which is what a server wants.
+    const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
     pub async fn new() -> Result<Self> {
         Self::listen_at(0).await
@@ -75,32 +83,52 @@ impl Wave {
 
     pub async fn listen_at(port: u16) -> Result<Self> {
         let socket = UdpSocket::bind(format!("0.0.0.0:{port}")).await?;
-        let remote = Vec::new();
-        let queues = Vec::new();
-        let pending = Vec::new();
 
         Ok(Self {
             socket,
-            remote,
-            queues,
-            pending,
+            remote: HashMap::new(),
+            queues: HashMap::new(),
+            pending: Vec::new(),
+            handshake_timeout: Self::HANDSHAKE_TIMEOUT,
         })
     }
 
+    // Override how long mid-handshake reads wait before failing. Lower it on
+    // a low-latency link to free up a stalled handshake sooner; raise it on a
+    // lossy or high-latency one.
+    pub fn set_handshake_timeout(&mut self, timeout: Duration) {
+        self.handshake_timeout = timeout;
+    }
+
     pub fn debug_print_remotes(&self) {
-        for r in &self.remote {
+        for r in self.remote.values() {
             println!("Connected Addr: {:?} Status: {:?}", r.addr, r.status);
         }
     }
 
     pub fn debug_queue_info(&self) {
-        for q in &self.queues {
-            println!("Queue Addr: {:?} Messages: {}", q.addr, q.messages.len());
+        for (addr, messages) in &self.queues {
+            println!("Queue Addr: {:?} Messages: {}", addr, messages.len());
         }
     }
 
     pub async fn connect(&mut self, remote: &str) -> Result<SocketAddr> {
         let addr: SocketAddr = remote.parse()?;
+
+        // A handshake that fails part way through leaves a half-open peer
+        // entry — no crypto, but Status::Ecdh — which would poison a later
+        // genuine handshake with the same peer. Drop it on any error so the
+        // next connect() starts clean.
+        match self.connect_inner(addr).await {
+            Ok(addr) => Ok(addr),
+            Err(e) => {
+                self.reset_remote(&addr);
+                Err(e)
+            }
+        }
+    }
+
+    async fn connect_inner(&mut self, addr: SocketAddr) -> Result<SocketAddr> {
         self.socket.connect(addr).await?;
 
         // Reset any crypto. We are the initiating side of this handshake.
@@ -114,9 +142,14 @@ impl Wave {
         let secret = Crypto::gen_secret();
         let public = Crypto::gen_pk_bytes(&secret);
 
-        // Send and receive public keys
+        // Send our public key, then wait for the peer's — specifically from
+        // the peer we are connecting to, and not forever. Going through
+        // recv_raw_from() rather than receive() also means a packet from some
+        // unrelated peer is buffered for later instead of being answered with
+        // a whole responder-side handshake from inside connect().
         self.send_inner(&remote.addr, public.as_bytes()).await?;
-        let (_source, remote_public) = self.receive().await?;
+        let raw = self.recv_raw_from(&addr).await?;
+        let remote_public = Self::unpackage(&mut raw.as_slice())?;
 
         // Derive the handshake keys from the ECDH shared secret via HKDF
         // rather than using the raw secret as an AES key directly.
@@ -138,43 +171,46 @@ impl Wave {
     }
 
     fn update_remote(&mut self, remote: &Remote) {
-        // Remove old Remote struct if it exists
-        let index = self.remote.iter().position(|x| x.addr == remote.addr);
-        if let Some(index) = index {
-            self.remote.remove(index);
-        }
-        // Push current Remote struct
-        self.remote.push(remote.clone());
+        self.remote.insert(remote.addr, remote.clone());
     }
 
-    fn lookup_remote(&mut self, addr: &SocketAddr) -> Result<Remote> {
+    // Forget a peer entirely. Used to clear a half-open session after a failed
+    // or timed-out handshake, so a stalled peer leaves nothing behind.
+    fn reset_remote(&mut self, addr: &SocketAddr) {
+        self.remote.remove(addr);
+    }
+
+    // A blank session for a peer we have not spoken to yet.
+    fn new_remote(addr: SocketAddr) -> Remote {
+        Remote {
+            addr,
+            crypto: None,
+            status: Status::Start,
+            // An unknown peer contacting us means we are the responder;
+            // connect() overrides this when we initiate.
+            role: Role::Responder,
+        }
+    }
+
+    fn lookup_remote(&self, addr: &SocketAddr) -> Result<Remote> {
         // Return a *copy* of the Remote struct if it exists for the endpoint,
-        // else create a new Remote struct. This deliberately does not remove
-        // the stored entry: callers mutate the copy and persist it with
-        // update_remote(), so an early return on any error path leaves the
-        // existing session intact instead of silently dropping the peer.
-        if let Some(index) = self.remote.iter().position(|x| x.addr == *addr) {
-            Ok(self.remote[index].clone())
-        } else {
-            Ok(Remote {
-                addr: *addr,
-                crypto: None,
-                status: Status::Start,
-                // An unknown peer contacting us means we are the responder;
-                // connect() overrides this when we initiate.
-                role: Role::Responder,
-            })
+        // else a fresh one. This deliberately does not remove the stored
+        // entry: callers mutate the copy and persist it with update_remote(),
+        // so an early return on any error path leaves the existing session
+        // intact instead of silently dropping the peer.
+        //
+        // Used by paths that must hold peer state across an await (the
+        // handshake). The steady-state send/receive paths mutate the stored
+        // Remote in place instead, and so never copy a key schedule.
+        match self.remote.get(addr) {
+            Some(remote) => Ok(remote.clone()),
+            None => Ok(Self::new_remote(*addr)),
         }
     }
 
-    fn lookup_queue(&mut self, addr: &SocketAddr) -> Option<Queue> {
-        // Return queue if it exists for the endpoint, else None
-        if let Some(index) = self.queues.iter().position(|x| x.addr == *addr) {
-            let queue = self.queues.remove(index);
-            Some(queue)
-        } else {
-            None
-        }
+    fn lookup_queue(&mut self, addr: &SocketAddr) -> Option<Vec<Vec<u8>>> {
+        // Take the queued messages for this endpoint, if any.
+        self.queues.remove(addr)
     }
 
     pub fn queue_clear(&mut self, addr: &SocketAddr) {
@@ -187,20 +223,20 @@ impl Wave {
         let mut err_queue = Vec::new();
 
         // Check for previous queue
-        if let Some(mut queue) = self.lookup_queue(addr) {
+        if let Some(mut messages) = self.lookup_queue(addr) {
             let mut success = true;
             // need to re-crypto if previous sends failed
             match self.connect(&addr.to_string()).await {
                 Ok(_) => {}
                 Err(_) => {
-                    queue.messages.push(data.to_vec());
-                    self.queues.push(queue);
+                    messages.push(data.to_vec());
+                    self.queues.insert(*addr, messages);
                     return Ok(Vec::new());
                 }
             }
 
             // Iterate through the queue
-            for message in queue.messages {
+            for message in messages {
                 // While succeeding...
                 if success {
                     // Keep sending or else add all remaining messages to the queue
@@ -215,11 +251,10 @@ impl Wave {
                     err_queue.push(message);
                 }
             }
-            // If we failed to send all messages, re-add queue to self.queue
+            // If we failed to send all messages, re-add queue to self.queues
             if !err_queue.is_empty() {
                 err_queue.push(data.to_vec());
-                queue.messages = err_queue;
-                self.queues.push(queue);
+                self.queues.insert(*addr, err_queue);
                 return Ok(res);
             }
         }
@@ -232,11 +267,7 @@ impl Wave {
 
         // Final push queue
         if !err_queue.is_empty() {
-            let new_queue = Queue {
-                addr: *addr,
-                messages: err_queue,
-            };
-            self.queues.push(new_queue);
+            self.queues.insert(*addr, err_queue);
         }
 
         Ok(res)
@@ -270,7 +301,6 @@ impl Wave {
     // its handshake packets without re-entering the rekey check (which calls
     // connect(), which would otherwise recurse).
     async fn send_inner(&mut self, addr: &SocketAddr, data: &[u8]) -> Result<usize> {
-        let mut remote = self.lookup_remote(addr)?;
         // Package message
         let mut buf = Vec::new();
         let data_len = data.len();
@@ -284,29 +314,31 @@ impl Wave {
         // Package up message
         Self::package(&mut buf, data)?;
 
-        // Encrypt if crypto is in use
-        let message = if let Some(crypto) = remote.crypto.as_mut() {
-            // The nonce carries the send counter, which doubles as this
-            // packet's sequence number for the peer's replay window.
-            let nonce = Crypto::nonce(crypto.tx_counter);
-            let mut ciphertext = crypto
-                .tx
-                .encrypt((&nonce).into(), &*buf)
-                .map_err(|e| anyhow!("Failed to encrypt message: {e}"))?;
-            crypto.tx_counter += 1;
-            crypto.tx_bytes += data_len as u64;
-            let mut message = nonce.to_vec();
-            message.append(&mut ciphertext);
-            message
-        } else {
-            buf
+        // Encrypt if crypto is in use. This mutates the stored session in
+        // place, so the counter bump is persisted *before* transmitting by
+        // construction — a failed send only burns a sequence number (the
+        // peer's replay window tolerates gaps), whereas persisting afterwards
+        // could reuse a nonce on the next send. There is no await between the
+        // lookup and the mutation, so no copy of the key schedule is needed.
+        let message = match self.remote.get_mut(addr).and_then(|r| r.crypto.as_mut()) {
+            Some(crypto) => {
+                // The nonce carries the send counter, which doubles as this
+                // packet's sequence number for the peer's replay window.
+                let nonce = Crypto::nonce(crypto.tx_counter);
+                let mut ciphertext = crypto
+                    .tx
+                    .encrypt((&nonce).into(), &*buf)
+                    .map_err(|e| anyhow!("Failed to encrypt message: {e}"))?;
+                crypto.tx_counter += 1;
+                crypto.tx_bytes += data_len as u64;
+                let mut message = nonce.to_vec();
+                message.append(&mut ciphertext);
+                message
+            }
+            None => buf,
         };
 
-        // Persist the counter bump *before* transmitting. A failed send only
-        // burns a sequence number (the peer's replay window tolerates gaps),
-        // whereas persisting afterwards could reuse a nonce on the next send.
-        self.update_remote(&remote);
-        self.socket.send_to(&message, remote.addr).await?;
+        self.socket.send_to(&message, addr).await?;
         Ok(data_len)
     }
 
@@ -327,11 +359,28 @@ impl Wave {
         Ok((source, buf))
     }
 
-    // Read raw datagrams until one arrives from `expected`. Datagrams from
-    // any other address are buffered in `pending` (bounded by MAX_PENDING)
-    // instead of being mistaken for the packet we're waiting on, so a
-    // concurrent, unrelated remote can't desync or hijack this handshake.
+    // Read raw datagrams until one arrives from `expected`, or the handshake
+    // timeout expires.
+    //
+    // The deadline covers the whole wait, not each individual read. A
+    // per-read timeout would be reset by every packet that arrives, so an
+    // attacker could hold this call open indefinitely by trickling noise from
+    // some third address while the peer we actually want stays silent.
     async fn recv_raw_from(&mut self, expected: &SocketAddr) -> Result<Vec<u8>> {
+        let timeout = self.handshake_timeout;
+        match async_std::future::timeout(timeout, self.recv_raw_from_inner(expected)).await {
+            Ok(result) => result,
+            Err(_) => Err(anyhow!(
+                "Timed out after {timeout:?} waiting for a packet from {expected}"
+            )),
+        }
+    }
+
+    // Datagrams from an address other than `expected` are buffered in
+    // `pending` (bounded by MAX_PENDING) instead of being mistaken for the
+    // packet we're waiting on, so a concurrent, unrelated remote can't desync
+    // or hijack this handshake.
+    async fn recv_raw_from_inner(&mut self, expected: &SocketAddr) -> Result<Vec<u8>> {
         if let Some(index) = self.pending.iter().position(|(addr, _)| addr == expected) {
             let (_, data) = self.pending.remove(index);
             return Ok(data);
@@ -406,49 +455,78 @@ impl Wave {
         source: SocketAddr,
         raw: Vec<u8>,
     ) -> Result<(SocketAddr, Vec<u8>)> {
-        let mut remote = self.lookup_remote(&source)?;
-        let decrypted = Self::decrypt(&mut remote, &raw);
-        // Persist any crypto reset / replay-window advance before a parse
-        // error can bail us out, so the peer's state is never lost.
-        self.update_remote(&remote);
+        // Decrypt against the stored session in place. Nothing awaits between
+        // the lookup and the mutation, so the established-session path — the
+        // hot one — neither scans nor copies a key schedule. Mutating in
+        // place also means any crypto reset or replay-window advance is
+        // persisted before a parse error can bail us out, so the peer's state
+        // is never computed and then discarded.
+        let remote = self
+            .remote
+            .entry(source)
+            .or_insert_with(|| Self::new_remote(source));
+        let decrypted = Self::decrypt(remote, &raw);
+        // If crypto is not yet in use, setup with ECDH. We are the responder.
+        let needs_handshake = remote.crypto.is_none() && remote.status != Status::Ecdh;
         let plaintext = decrypted?;
 
         // Unpackage message
         let message = Self::unpackage(&mut plaintext.as_slice())?;
 
-        // If crypto is not yet in use, setup with ECDH. We are the responder.
-        if remote.crypto.is_none() && remote.status != Status::Ecdh {
-            remote.role = Role::Responder;
-            let private = Crypto::gen_secret();
-            let public = Crypto::gen_pk_bytes(&private);
-            let ss = Crypto::gen_shared_secret(&message, &private)?;
-            self.send_inner(&remote.addr, public.as_bytes()).await?;
-            remote.crypto = Some(Crypto::derive(ss.raw_secret_bytes(), Role::Responder)?);
-            self.update_remote(&remote);
-
-            // Receive the generated AES256 key, specifically from this
-            // remote (not just whatever packet arrives next)
-            let key_raw = self.recv_raw_from(&remote.addr).await?;
-            let key_plain = Self::decrypt(&mut remote, &key_raw);
-            self.update_remote(&remote);
-            let k = Self::unpackage(&mut key_plain?.as_slice())?;
-            if k.len() != 32 {
-                return Err(anyhow!("Invalid session key length ( {} != 32 )", k.len()));
-            }
-            remote.crypto = Some(Crypto::derive(&k, Role::Responder)?);
-            remote.status = Status::Encrypted;
-            self.update_remote(&remote);
-
-            // Likewise, wait for this remote's first real message
-            let msg_raw = self.recv_raw_from(&remote.addr).await?;
-            let msg_plain = Self::decrypt(&mut remote, &msg_raw);
-            self.update_remote(&remote);
-            let message = Self::unpackage(&mut msg_plain?.as_slice())?;
-            Ok((source, message))
-        } else {
-            self.update_remote(&remote);
-            Ok((source, message))
+        if !needs_handshake {
+            return Ok((source, message));
         }
+
+        // A handshake that fails or times out part way through leaves the
+        // peer half-open; drop it so a stalled or spoofed opener cannot park
+        // state on us or poison the peer's next genuine handshake.
+        match self.handshake_as_responder(source, &message).await {
+            Ok(message) => Ok((source, message)),
+            Err(e) => {
+                self.reset_remote(&source);
+                Err(e)
+            }
+        }
+    }
+
+    // Complete the responder side of a handshake whose opening public key
+    // (`peer_public`) has just arrived, and return the peer's first real
+    // application message.
+    //
+    // This holds an owned copy of the peer state, since it mutates it across
+    // awaits; the copies are per-handshake, not per-packet.
+    async fn handshake_as_responder(
+        &mut self,
+        source: SocketAddr,
+        peer_public: &[u8],
+    ) -> Result<Vec<u8>> {
+        let mut remote = self.lookup_remote(&source)?;
+        remote.role = Role::Responder;
+        let private = Crypto::gen_secret();
+        let public = Crypto::gen_pk_bytes(&private);
+        let ss = Crypto::gen_shared_secret(peer_public, &private)?;
+        self.send_inner(&remote.addr, public.as_bytes()).await?;
+        remote.crypto = Some(Crypto::derive(ss.raw_secret_bytes(), Role::Responder)?);
+        self.update_remote(&remote);
+
+        // Receive the generated AES256 key, specifically from this remote
+        // (not just whatever packet arrives next), and not indefinitely.
+        let key_raw = self.recv_raw_from(&remote.addr).await?;
+        let key_plain = Self::decrypt(&mut remote, &key_raw);
+        self.update_remote(&remote);
+        let k = Self::unpackage(&mut key_plain?.as_slice())?;
+        if k.len() != 32 {
+            return Err(anyhow!("Invalid session key length ( {} != 32 )", k.len()));
+        }
+        remote.crypto = Some(Crypto::derive(&k, Role::Responder)?);
+        remote.status = Status::Encrypted;
+        self.update_remote(&remote);
+
+        // Likewise, wait for this remote's first real message
+        let msg_raw = self.recv_raw_from(&remote.addr).await?;
+        let msg_plain = Self::decrypt(&mut remote, &msg_raw);
+        self.update_remote(&remote);
+        Self::unpackage(&mut msg_plain?.as_slice())
     }
 
     fn package(sink: &mut impl Write, data: &[u8]) -> Result<()> {
@@ -605,6 +683,37 @@ impl Crypto {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
+
+    // Short enough to keep the timeout tests quick, long enough not to fire
+    // spuriously on a loaded machine.
+    const TEST_TIMEOUT: Duration = Duration::from_millis(300);
+    // Ceiling for "did not hang". Well above TEST_TIMEOUT, well below the
+    // 10s production default, so a regression to unbounded blocking fails
+    // the assertion instead of stalling the run.
+    const TEST_CEILING: Duration = Duration::from_millis(2000);
+
+    // Bound a wait that the test expects to be satisfied. An idle receive()
+    // blocks indefinitely by design — that is what a server wants — so a test
+    // awaiting a specific reply has to impose its own deadline. Without this,
+    // a broken crypto change shows up as a hung CI run rather than a failed
+    // assertion, which is half of what made finding 8 painful.
+    async fn expect_soon<T>(label: &str, fut: impl std::future::Future<Output = T>) -> T {
+        match async_std::future::timeout(TEST_CEILING, fut).await {
+            Ok(value) => value,
+            Err(_) => panic!("{label} did not complete within {TEST_CEILING:?}"),
+        }
+    }
+
+    // A plaintext Wave-framed ECDH public key: the opening packet of a
+    // handshake.
+    fn handshake_opener() -> Vec<u8> {
+        let secret = Crypto::gen_secret();
+        let public = Crypto::gen_pk_bytes(&secret);
+        let mut frame = Vec::new();
+        Wave::package(&mut frame, public.as_bytes()).unwrap();
+        frame
+    }
 
     #[test]
     fn package_success() {
@@ -672,10 +781,7 @@ mod tests {
 
         // A plaintext framed public key is a peer restarting the handshake,
         // which must still reset the session so rekeying can be followed.
-        let secret = Crypto::gen_secret();
-        let public = Crypto::gen_pk_bytes(&secret);
-        let mut frame = Vec::new();
-        Wave::package(&mut frame, public.as_bytes()).unwrap();
+        let frame = handshake_opener();
 
         assert!(Wave::decrypt(&mut remote, &frame).is_ok());
         assert!(remote.crypto.is_none());
@@ -776,7 +882,7 @@ mod tests {
             // that an error path cannot silently drop the session.
             let _ = w.lookup_remote(&addr).unwrap();
             assert_eq!(w.remote.len(), 1);
-            assert_eq!(w.remote[0].status, Status::Encrypted);
+            assert_eq!(w.remote[&addr].status, Status::Encrypted);
         });
     }
 
@@ -787,7 +893,9 @@ mod tests {
             let server_addr = server.socket.local_addr().unwrap();
 
             let handle = async_std::task::spawn(async move {
-                let (addr, msg) = server.receive().await.unwrap();
+                let (addr, msg) = expect_soon("server receive", server.receive())
+                    .await
+                    .unwrap();
                 assert_eq!(msg, b"ping");
                 server.send(&addr, b"pong").await.unwrap();
             });
@@ -798,7 +906,9 @@ mod tests {
                 .await
                 .unwrap();
             client.send(&sa, b"ping").await.unwrap();
-            let (_, reply) = client.receive().await.unwrap();
+            let (_, reply) = expect_soon("client receive", client.receive())
+                .await
+                .unwrap();
             assert_eq!(reply, b"pong");
 
             handle.await;
@@ -812,10 +922,14 @@ mod tests {
             let server_addr = server.socket.local_addr().unwrap();
 
             let handle = async_std::task::spawn(async move {
-                let (_, first) = server.receive().await.unwrap();
+                let (_, first) = expect_soon("first receive", server.receive())
+                    .await
+                    .unwrap();
                 assert_eq!(first, b"before");
                 // Survives the peer's re-handshake and keeps delivering.
-                let (_, second) = server.receive().await.unwrap();
+                let (_, second) = expect_soon("second receive", server.receive())
+                    .await
+                    .unwrap();
                 assert_eq!(second, b"after");
             });
 
@@ -866,6 +980,89 @@ mod tests {
             // dropped or misattributed to peer_a's handshake/session.
             assert_eq!(w.pending.len(), 1);
             assert_eq!(w.pending[0].1, b"from-b");
+        });
+    }
+
+    #[test]
+    fn handshake_times_out_when_peer_goes_silent() {
+        async_std::task::block_on(async {
+            let mut server = Wave::listen_at(0).await.unwrap();
+            server.set_handshake_timeout(TEST_TIMEOUT);
+            let server_addr = server.socket.local_addr().unwrap();
+
+            // A peer opens a handshake and then stops responding — a crash,
+            // packet loss, or an attacker parking a receive() call forever.
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            peer.send_to(&handshake_opener(), server_addr).await.unwrap();
+
+            let start = Instant::now();
+            let result = server.receive().await;
+            let elapsed = start.elapsed();
+
+            assert!(result.is_err(), "a silent peer must not hang receive()");
+            assert!(elapsed < TEST_CEILING, "receive() blocked for {elapsed:?}");
+            assert!(
+                server.remote.is_empty(),
+                "the half-open session must not survive the failed handshake"
+            );
+        });
+    }
+
+    #[test]
+    fn connect_times_out_when_peer_silent() {
+        async_std::task::block_on(async {
+            // A bound socket that never answers: connect() must give up
+            // rather than block on the peer's public key indefinitely.
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let peer_addr = peer.local_addr().unwrap();
+
+            let mut client = Wave::new().await.unwrap();
+            client.set_handshake_timeout(TEST_TIMEOUT);
+
+            let start = Instant::now();
+            let result = client.connect(&peer_addr.to_string()).await;
+            let elapsed = start.elapsed();
+
+            assert!(result.is_err(), "a silent peer must not hang connect()");
+            assert!(elapsed < TEST_CEILING, "connect() blocked for {elapsed:?}");
+            assert!(
+                client.remote.is_empty(),
+                "the half-open session must not survive the failed handshake"
+            );
+        });
+    }
+
+    #[test]
+    fn unrelated_traffic_does_not_extend_the_deadline() {
+        async_std::task::block_on(async {
+            let mut w = Wave::listen_at(0).await.unwrap();
+            w.set_handshake_timeout(TEST_TIMEOUT);
+            let w_addr = w.socket.local_addr().unwrap();
+
+            // Nobody is listening here, so nothing ever arrives from it.
+            let expected: SocketAddr = "127.0.0.1:9".parse().unwrap();
+
+            // Meanwhile a third party trickles packets faster than the
+            // timeout. If the deadline were per-read rather than per-wait,
+            // each of these would reset it and the call would run for the
+            // full flood duration (~1s) instead of expiring on schedule.
+            let flood = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            async_std::task::spawn(async move {
+                for _ in 0..40 {
+                    let _ = flood.send_to(b"noise", w_addr).await;
+                    async_std::task::sleep(Duration::from_millis(25)).await;
+                }
+            });
+
+            let start = Instant::now();
+            let result = w.recv_raw_from(&expected).await;
+            let elapsed = start.elapsed();
+
+            assert!(result.is_err());
+            assert!(
+                elapsed < Duration::from_millis(800),
+                "unrelated traffic extended the deadline: waited {elapsed:?}"
+            );
         });
     }
 }

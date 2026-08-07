@@ -15,6 +15,5 @@ async-net = "2.0.0"
 async-std = "1.13.2"
 hkdf = "0.12.4"
 k256 = { version = "0.13.4", features = ["ecdh"] }
-rand = "0.10.0"
 sha2 = "0.10.9"
 zeroize = "1.8.2"

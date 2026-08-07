@@ -185,11 +185,33 @@ pre-shared secret into the handshake — which Wave does not currently do.
 ### Other known limitations
 
 - Peers are identified only by UDP source address, which is spoofable.
-- There are no handshake timeouts; a peer that stops responding mid-handshake
-  will block the call.
+- An idle `receive()` waiting for a first packet blocks indefinitely by design.
+  Only the handshake is bounded (see below); if your application expects a
+  reply within some deadline, impose that deadline yourself.
 - Undecryptable packets are dropped without tearing down the session, but a
   well-formed plaintext public key from a spoofed source address will still
   reset it and force a renegotiation.
+
+## Handshake timeouts
+
+Every read taken *during* a handshake is bounded, defaulting to 10 seconds:
+
+```rust
+let mut wave = Wave::listen_at(9003).await?;
+wave.set_handshake_timeout(Duration::from_secs(3));
+```
+
+On expiry the call returns an error and the half-open session is discarded, so
+a peer that opens a handshake and then goes silent — through malice, a crash,
+or packet loss — cannot park a `receive()` call or leave state behind.
+
+The deadline covers the whole wait rather than each individual read. That
+distinction matters: with a per-read deadline, a third party trickling packets
+from an unrelated address would reset the clock indefinitely while the peer you
+are actually waiting on stays silent.
+
+An idle `receive()` is deliberately *not* bounded by this — a server waiting
+for its first packet from anybody should block.
 
 ## Compatibility
 
